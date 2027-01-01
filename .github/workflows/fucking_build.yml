@@ -1,0 +1,177 @@
+
+name: AWS Fucking Build & Release
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+
+  # Read version from .aws_auto_release
+  prepare:
+    name: Read Release Version
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: |
+          VERSION="$(python3 -c '
+          from pathlib import Path
+          import re
+
+          lines = Path(".aws_auto_release").read_text().splitlines()
+
+          if len(lines) != 1:
+              raise SystemExit("Version file must contain exactly one line")
+
+          version = lines[0].strip()
+
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:_[a-zA-Z0-9]+)*", version):
+              raise SystemExit("Invalid version format: " + version)
+
+          print(version)
+          ')"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "AWS Version: $VERSION"
+
+  # Windows x64 build
+  windows:
+    name: Windows x64 / MSVC
+    runs-on: windows-latest
+    needs: prepare
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -A x64
+          -DAWS_FETCH_DEPS=ON
+          -DAWS_CONSOLE=ON
+          -DBUILD_TESTING=ON
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Run CTest
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: aws-windows-build
+          path: build/Release/aws_workshop.exe
+          if-no-files-found: error
+
+  # Linux x64 build
+  linux:
+    name: Linux x64 / GCC
+    runs-on: ubuntu-latest
+    needs: prepare
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            libgl1-mesa-dev \
+            xorg-dev
+
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWS_FETCH_DEPS=ON \
+            -DBUILD_TESTING=ON
+
+      - name: Build
+        run: cmake --build build --parallel 2
+
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Upload Linux build
+        uses: actions/upload-artifact@v4
+        with:
+          name: aws-linux-build
+          path: build/aws_workshop
+          if-no-files-found: error
+
+  # Publish both builds in one release
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    needs:
+      - prepare
+      - windows
+      - linux
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Download Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: aws-windows-build
+          path: dist/windows
+
+      - name: Download Linux build
+        uses: actions/download-artifact@v4
+        with:
+          name: aws-linux-build
+          path: dist/linux
+
+      - name: Rename release assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p dist/release
+
+          cp dist/windows/aws_workshop.exe \
+            "dist/release/windows_x86_64_${VERSION}.exe"
+
+          cp dist/linux/aws_workshop \
+            "dist/release/linux_x86_64_${VERSION}"
+
+          chmod +x "dist/release/linux_x86_64_${VERSION}"
+
+          echo "Release assets:"
+          ls -lh dist/release
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.version }}
+          name: AWS ${{ needs.prepare.outputs.version }}
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.prepare.outputs.version, 'testing') || contains(needs.prepare.outputs.version, 'beta') || contains(needs.prepare.outputs.version, 'alpha') || contains(needs.prepare.outputs.version, 'rc') }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/release/windows_x86_64_${{ needs.prepare.outputs.version }}.exe
+            dist/release/linux_x86_64_${{ needs.prepare.outputs.version }}
